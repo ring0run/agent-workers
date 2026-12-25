@@ -1,0 +1,55 @@
+{
+  "name": "@ring0/agent-workers",
+  "version": "0.1.0",
+  "description": "Safe YOLO reference worker adapters for Claude Managed Agents, Cursor Self-Hosted Machines, OpenAI Agents SDK, and OpenCode backed by ring0.run bare-metal microVMs.",
+  "homepage": "https://ring0.run",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ring0run/agent-workers.git"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "AGENTS.md",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.test.json --noEmit",
+    "build": "tsc -p tsconfig.json",
+    "test": "tsc -p tsconfig.test.json && node --test .test-dist/tests/*.test.js"
+  },
+  "dependencies": {
+    "@ring0/sdk": "^0.12.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  },
+  "keywords": [
+    "ring0",
+    "claude-managed-agents",
+    "cursor-machines",
+    "openai-agents",
+    "opencode",
+    "sandbox",
+    "microvm",
+    "safe-yolo",
+    "typescript"
+  ],
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  }
+}

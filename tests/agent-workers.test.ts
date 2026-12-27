@@ -24,6 +24,8 @@ interface MockApi {
   sandboxes: Map<string, Record<string, any>>;
   createDelayMs: number;
   commandDelayMsByPattern: Map<string, number>;
+  failHibernateIds: Set<string>;
+  failCommandPattern: string | null;
 }
 
 function startMockApi(): Promise<MockApi> {
@@ -31,8 +33,12 @@ function startMockApi(): Promise<MockApi> {
   const files = new Map<string, string>();
   const requests: MockRequest[] = [];
   const commandDelayMsByPattern = new Map<string, number>();
+  const failHibernateIds = new Set<string>();
   let seq = 1;
-  const apiState = { createDelayMs: 0 };
+  const apiState: { createDelayMs: number; failCommandPattern: string | null } = {
+    createDelayMs: 0,
+    failCommandPattern: null,
+  };
 
   const server = http.createServer((req, res) => {
     const chunks: Buffer[] = [];
@@ -127,6 +133,17 @@ function startMockApi(): Promise<MockApi> {
               send(409, {
                 error: "sandbox_hibernated",
                 message: `sandbox '${id}' is not running (state: SANDBOX_STATE_${String(sbx.state).toUpperCase()})`,
+              });
+              return;
+            }
+            if (apiState.failCommandPattern && String(body.cmd ?? "").includes(apiState.failCommandPattern)) {
+              send(200, {
+                exit_code: 128,
+                stdout: "",
+                stderr: "fatal: repository not found\n",
+                duration_ms: 10,
+                truncated: false,
+                timed_out: false,
               });
               return;
             }
@@ -255,6 +272,10 @@ function startMockApi(): Promise<MockApi> {
           return;
         }
         if (method === "POST" && rest === "hibernate") {
+          if (failHibernateIds.has(id)) {
+            send(409, { error: "sleeping_storage_quota", message: "hibernation storage quota exceeded" });
+            return;
+          }
           sbx.state = "hibernated";
           send(200, {
             sandbox: sbx,
@@ -292,6 +313,13 @@ function startMockApi(): Promise<MockApi> {
           apiState.createDelayMs = v;
         },
         commandDelayMsByPattern,
+        failHibernateIds,
+        get failCommandPattern() {
+          return apiState.failCommandPattern;
+        },
+        set failCommandPattern(v: string | null) {
+          apiState.failCommandPattern = v;
+        },
       });
     });
   });
@@ -610,5 +638,140 @@ describe("@ring0/agent-workers", () => {
     assert.equal(missingDestroy.found, false);
     assert.equal(missingDestroy.destroyed, false);
     await bridgeAfterRestart.destroyMachine("restart-dev-2");
+  });
+
+  it("runToolTurn preserves tool result and original error when post-turn hibernate fails", async () => {
+    const worker = createClaudeManagedAgentWorker({
+      apiUrl: api.baseUrl,
+      apiKey: VALID_KEY,
+      hibernateBetweenTurns: true,
+    });
+    const sbx = await worker.getOrCreateSession("hib-fail-sess");
+    api.failHibernateIds.add(sbx.id);
+    try {
+      const turn = await worker.runToolTurn("hib-fail-sess", { type: "bash", cmd: "echo deployed" });
+      assert.equal(turn.ok, true);
+      assert.equal(turn.output, "exec:echo deployed\n");
+      assert.equal(turn.hibernatedAfterTurn, false);
+      assert.match(turn.hibernateError ?? "", /storage quota/i);
+
+      // Tool error is not masked by hibernate error either
+      const badCallWorker = createClaudeManagedAgentWorker({
+        apiUrl: api.baseUrl,
+        apiKey: VALID_KEY,
+        hibernateBetweenTurns: true,
+      });
+      const sbx2 = await badCallWorker.getOrCreateSession("hib-mask-sess");
+      api.failHibernateIds.add(sbx2.id);
+      const origExec = badCallWorker.client.exec.bind(badCallWorker.client);
+      (badCallWorker.client as any).exec = async () => {
+        throw new Error("primary tool error");
+      };
+      await assert.rejects(
+        () => badCallWorker.runToolTurn("hib-mask-sess", { type: "bash", cmd: "echo boom" }),
+        /primary tool error/,
+      );
+      (badCallWorker.client as any).exec = origExec;
+      await badCallWorker.terminateSession("hib-mask-sess");
+    } finally {
+      api.failHibernateIds.delete(sbx.id);
+      await worker.terminateSession("hib-fail-sess");
+    }
+  });
+
+  it("CursorMachineBridge reuses existing machine, cleans up sandbox on failed clone, and removes duplicate name matches", async () => {
+    const bridge = createCursorMachineBridge({ apiUrl: api.baseUrl, apiKey: VALID_KEY });
+
+    // 1. Failed git clone destroys the newly created sandbox and does not orphan it
+    api.failCommandPattern = "bad-repo.git";
+    const beforeCount = api.sandboxes.size;
+    await assert.rejects(
+      () => bridge.provisionMachine({ machineId: "clone-fail-1", repoUrl: "https://github.com/acme/bad-repo.git" }),
+      /Failed cloning/,
+    );
+    assert.equal(api.sandboxes.size, beforeCount, "failed clone must not leak a sandbox");
+    api.failCommandPattern = null;
+
+    // 2. Repeated provisionMachine calls reuse the same sandbox (no duplicate VM)
+    const h1 = await bridge.provisionMachine({ machineId: "reuse-m1" });
+    const h2 = await bridge.provisionMachine({ machineId: "reuse-m1" });
+    assert.equal(h1.sandboxId, h2.sandboxId);
+
+    // 3. New bridge instance after process restart also reuses the exact-name sandbox
+    const bridge2 = createCursorMachineBridge({ apiUrl: api.baseUrl, apiKey: VALID_KEY });
+    const h3 = await bridge2.provisionMachine({ machineId: "reuse-m1" });
+    assert.equal(h3.sandboxId, h1.sandboxId);
+
+    // 4. destroyMachine removes both cached sandbox and any extra exact-name orphan
+    const orphan = await bridge2.client.createSandbox({ name: "cursor-machine-reuse-m1" });
+    assert.equal(api.sandboxes.has(orphan.id), true);
+    await bridge2.destroyMachine("reuse-m1");
+    assert.equal(api.sandboxes.has(h1.sandboxId), false);
+    assert.equal(api.sandboxes.has(orphan.id), false);
+  });
+
+  it("evicts stale cached sandboxes on 404 or terminal state and allows OpenAI/OpenCode destroy() to recover from 404", async () => {
+    // 1. ClaudeManagedAgentWorker replaces an externally deleted or stopped sandbox
+    const claude = createClaudeManagedAgentWorker({
+      apiUrl: api.baseUrl,
+      apiKey: VALID_KEY,
+      idleHibernateSecs: 1,
+      hibernateBetweenTurns: false,
+    });
+    const firstSbx = await claude.getOrCreateSession("stale-claude");
+    api.sandboxes.delete(firstSbx.id);
+    // Simulate stale cache past idle window
+    (claude as any).lastActivityMs.set("stale-claude", Date.now() - 10_000);
+    const replacement = await claude.getOrCreateSession("stale-claude");
+    assert.notEqual(replacement.id, firstSbx.id);
+    assert.equal(replacement.state, "running");
+
+    // Terminal state is also evicted and replaced
+    api.sandboxes.get(replacement.id)!.state = "stopped";
+    (claude as any).lastActivityMs.set("stale-claude", Date.now() - 10_000);
+    const replacement2 = await claude.getOrCreateSession("stale-claude");
+    assert.notEqual(replacement2.id, replacement.id);
+    await claude.terminateSession("stale-claude");
+
+    // 2. CursorMachineBridge evicts dead cache entry on 404 / terminal state so provisionMachine works again
+    const cursor = createCursorMachineBridge({ apiUrl: api.baseUrl, apiKey: VALID_KEY, idleHibernateSecs: 1 });
+    const ch1 = await cursor.provisionMachine({ machineId: "stale-cursor" });
+    api.sandboxes.delete(ch1.sandboxId);
+    (cursor as any).lastActivityMs.set("stale-cursor", Date.now() - 10_000);
+    await assert.rejects(() => cursor.execTask("stale-cursor", "echo hi"), /no longer exists/);
+    const ch2 = await cursor.provisionMachine({ machineId: "stale-cursor" });
+    assert.notEqual(ch2.sandboxId, ch1.sandboxId);
+    await cursor.destroyMachine("stale-cursor");
+
+    // 3. OpenAIAgentsSandboxRunner: destroy() handles 404 and clears state including desktopStarted
+    const openai = createOpenAIAgentsSandboxRunner({ apiUrl: api.baseUrl, apiKey: VALID_KEY, idleHibernateSecs: 1 });
+    await openai.runComputerAction({ type: "screenshot" });
+    const oId1 = openai.sandboxId!;
+    api.sandboxes.delete(oId1);
+    await openai.destroy();
+    assert.equal(openai.sandboxId, undefined);
+    assert.equal((openai as any).desktopStarted, false);
+    const oSbx2 = await openai.start("openai-recreated");
+    assert.notEqual(oSbx2.id, oId1);
+    // Stopped state on stale refresh recreates automatically
+    api.sandboxes.get(oSbx2.id)!.state = "stopped";
+    (openai as any).lastActivityMs = Date.now() - 10_000;
+    const oSbx3 = await openai.start("openai-recreated");
+    assert.notEqual(oSbx3.id, oSbx2.id);
+    await openai.destroy();
+
+    // 4. OpenCodeWorkspaceAdapter: destroy() handles 404 and clears state; stale terminal state recreates
+    const opencode = createOpenCodeWorkspaceAdapter({ apiUrl: api.baseUrl, apiKey: VALID_KEY, idleHibernateSecs: 1 });
+    const oc1 = await opencode.openWorkspace("oc-stale");
+    api.sandboxes.delete(oc1.id);
+    await opencode.destroy();
+    assert.equal(opencode.sandboxId, undefined);
+    const oc2 = await opencode.openWorkspace("oc-stale");
+    assert.notEqual(oc2.id, oc1.id);
+    api.sandboxes.get(oc2.id)!.state = "error";
+    (opencode as any).lastActivityMs = Date.now() - 10_000;
+    const oc3 = await opencode.openWorkspace("oc-stale");
+    assert.notEqual(oc3.id, oc2.id);
+    await opencode.destroy();
   });
 });

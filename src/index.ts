@@ -109,6 +109,11 @@ function isNotFoundError(err: unknown): boolean {
   return err instanceof Ring0Error && (err.status === 404 || err.code === "not_found");
 }
 
+function isTerminalSandboxState(state: unknown): boolean {
+  const s = String(state ?? "").toLowerCase();
+  return s === "stopped" || s === "error" || s === "destroyed";
+}
+
 async function lookupSandboxesByExactNameOrId(
   client: Ring0Client,
   exactName: string,
@@ -233,6 +238,7 @@ export interface ClaudeManagedToolResult {
   output: string;
   exitCode?: number;
   hibernatedAfterTurn: boolean;
+  hibernateError?: string;
 }
 
 /**
@@ -265,7 +271,7 @@ export class ClaudeManagedAgentWorker {
       lastActive > 0 &&
       Date.now() - lastActive >= idleSecs * 1000;
 
-    if (cached && cached.state !== "hibernated" && !maybeStale) {
+    if (cached && cached.state !== "hibernated" && !isTerminalSandboxState(cached.state) && !maybeStale) {
       return cached;
     }
 
@@ -283,25 +289,58 @@ export class ClaudeManagedAgentWorker {
     return promise;
   }
 
+  private evictSession(sessionId: string): void {
+    this.sessions.delete(sessionId);
+    this.lastActivityMs.delete(sessionId);
+  }
+
   private async acquireSession(
     sessionId: string,
     cached: Sandbox | undefined,
     maybeStale: boolean,
   ): Promise<Sandbox> {
     if (cached) {
-      let current = cached;
-      if (maybeStale) {
-        current = await this.client.getSandbox(cached.id);
-        this.sessions.set(sessionId, current);
+      let current: Sandbox | undefined = cached;
+      if (isTerminalSandboxState(current.state)) {
+        this.evictSession(sessionId);
+        current = undefined;
+      } else if (maybeStale) {
+        try {
+          current = await this.client.getSandbox(cached.id);
+          if (isTerminalSandboxState(current.state)) {
+            this.evictSession(sessionId);
+            current = undefined;
+          } else {
+            this.sessions.set(sessionId, current);
+          }
+        } catch (err: unknown) {
+          if (isNotFoundError(err)) {
+            this.evictSession(sessionId);
+            current = undefined;
+          } else {
+            throw err;
+          }
+        }
       }
-      if (current.state === "hibernated") {
-        const woke = await this.client.wakeSandbox(current.id);
-        this.sessions.set(sessionId, woke.sandbox);
-        this.lastActivityMs.set(sessionId, Date.now());
-        return woke.sandbox;
+      if (current) {
+        if (current.state === "hibernated") {
+          try {
+            const woke = await this.client.wakeSandbox(current.id);
+            this.sessions.set(sessionId, woke.sandbox);
+            this.lastActivityMs.set(sessionId, Date.now());
+            return woke.sandbox;
+          } catch (err: unknown) {
+            if (isNotFoundError(err)) {
+              this.evictSession(sessionId);
+            } else {
+              throw err;
+            }
+          }
+        } else {
+          this.lastActivityMs.set(sessionId, Date.now());
+          return current;
+        }
       }
-      this.lastActivityMs.set(sessionId, Date.now());
-      return current;
     }
 
     const sandboxName = `claude-managed-${sessionId}`;
@@ -365,7 +404,20 @@ export class ClaudeManagedAgentWorker {
       return inflight;
     }
     const promise = (async () => {
-      const fresh = await this.client.getSandbox(sandboxId);
+      let fresh: Sandbox;
+      try {
+        fresh = await this.client.getSandbox(sandboxId);
+      } catch (err: unknown) {
+        if (isNotFoundError(err)) {
+          this.evictSession(sessionId);
+          return null;
+        }
+        throw err;
+      }
+      if (isTerminalSandboxState(fresh.state)) {
+        this.evictSession(sessionId);
+        return null;
+      }
       this.sessions.set(sessionId, fresh);
       if (fresh.state === "hibernated") {
         const woke = await this.client.wakeSandbox(fresh.id);
@@ -379,9 +431,9 @@ export class ClaudeManagedAgentWorker {
         this.pendingSessions.delete(sessionId);
       }
     });
-    this.pendingSessions.set(sessionId, promise);
+    this.pendingSessions.set(sessionId, promise as Promise<Sandbox>);
     const updated = await promise;
-    return updated.state === "running" ? updated : null;
+    return updated && updated.state === "running" ? updated : null;
   }
 
   /** Execute a single managed-agent tool turn and optionally hibernate immediately after. */
@@ -397,6 +449,7 @@ export class ClaudeManagedAgentWorker {
     let output = "";
     let exitCode: number | undefined;
     let hibernatedAfterTurn = false;
+    let hibernateError: string | undefined;
 
     const executeCall = async (sandboxId: string): Promise<void> => {
       if (call.type === "bash") {
@@ -427,6 +480,10 @@ export class ClaudeManagedAgentWorker {
       try {
         await executeCall(sbx.id);
       } catch (err: unknown) {
+        if (isNotFoundError(err)) {
+          this.evictSession(sessionId);
+          throw err;
+        }
         if (!isSandboxNotRunningError(err)) {
           throw err;
         }
@@ -453,9 +510,14 @@ export class ClaudeManagedAgentWorker {
           this.sessions.get(sessionId)?.id === sbx.id &&
           (shouldHibernate || (opts.hibernateAfter !== false && deferredHibernate));
         if (doHibernate && sbx) {
-          const hib = await this.client.hibernateSandbox(sbx.id);
-          this.sessions.set(sessionId, hib.sandbox);
-          hibernatedAfterTurn = true;
+          try {
+            const hib = await this.client.hibernateSandbox(sbx.id);
+            this.sessions.set(sessionId, hib.sandbox);
+            hibernatedAfterTurn = true;
+          } catch (hibErr: unknown) {
+            hibernatedAfterTurn = false;
+            hibernateError = hibErr instanceof Error ? hibErr.message : String(hibErr);
+          }
         }
       }
     }
@@ -467,6 +529,7 @@ export class ClaudeManagedAgentWorker {
       output,
       exitCode,
       hibernatedAfterTurn,
+      ...(hibernateError !== undefined ? { hibernateError } : {}),
     };
   }
 
@@ -598,7 +661,53 @@ export class CursorMachineBridge {
     return promise;
   }
 
+  private evictMachine(machineId: string): void {
+    this.machines.delete(machineId);
+    this.lastActivityMs.delete(machineId);
+  }
+
   private async doProvisionMachine(opts: ProvisionCursorMachineOptions): Promise<CursorMachineHandle> {
+    const cached = this.machines.get(opts.machineId);
+    if (cached) {
+      if (isTerminalSandboxState(cached.state)) {
+        this.evictMachine(opts.machineId);
+      } else {
+        try {
+          let current = await this.client.getSandbox(cached.id);
+          if (isTerminalSandboxState(current.state)) {
+            this.evictMachine(opts.machineId);
+          } else {
+            if (current.state === "hibernated") {
+              current = await this.wakeMachine(opts.machineId, current.id);
+            } else {
+              this.machines.set(opts.machineId, current);
+              this.lastActivityMs.set(opts.machineId, Date.now());
+            }
+            return this.toHandle(opts.machineId, current);
+          }
+        } catch (err: unknown) {
+          if (isNotFoundError(err)) {
+            this.evictMachine(opts.machineId);
+          } else {
+            throw err;
+          }
+        }
+      }
+    }
+
+    const sandboxName = `cursor-machine-${opts.machineId}`;
+    const existing = await this.client.listSandboxes({ name: sandboxName });
+    const match = existing.find(
+      (s) => s.name === sandboxName && (s.state === "running" || s.state === "hibernated"),
+    );
+    if (match) {
+      const ready =
+        match.state === "hibernated" ? await this.wakeMachine(opts.machineId, match.id) : match;
+      this.machines.set(opts.machineId, ready);
+      this.lastActivityMs.set(opts.machineId, Date.now());
+      return this.toHandle(opts.machineId, ready);
+    }
+
     const { networkPolicy, envVars } = buildWorkerSafeYoloPolicy({
       allowDomains: [
         "api2.cursor.sh",
@@ -615,7 +724,7 @@ export class CursorMachineBridge {
     });
 
     const sbx = await this.client.createSandbox({
-      name: `cursor-machine-${opts.machineId}`,
+      name: sandboxName,
       size: opts.size ?? this.config.size ?? "default",
       region: this.config.region,
       template: this.config.template,
@@ -630,21 +739,26 @@ export class CursorMachineBridge {
       vlan: this.config.vlan,
       rewind_buffer_size: this.config.rewindBufferSize ?? 8,
     });
-    this.machines.set(opts.machineId, sbx);
-    this.lastActivityMs.set(opts.machineId, Date.now());
 
     if (opts.repoUrl) {
       const targetDir = this.config.workspaceDir ?? "/workspace";
       const cloneArgs = opts.branch
         ? `git clone --branch ${shellQuote(opts.branch)} --depth 1 ${shellQuote(opts.repoUrl)} ${shellQuote(targetDir)}`
         : `git clone --depth 1 ${shellQuote(opts.repoUrl)} ${shellQuote(targetDir)}`;
-      const res = await this.client.exec(sbx.id, { cmd: cloneArgs, timeout_secs: 180 });
-      if (res.exit_code !== 0) {
-        throw new Error(`Failed cloning ${opts.repoUrl}: ${res.stderr || res.stdout}`);
+      try {
+        const res = await this.client.exec(sbx.id, { cmd: cloneArgs, timeout_secs: 180 });
+        if (res.exit_code !== 0) {
+          throw new Error(`Failed cloning ${opts.repoUrl}: ${res.stderr || res.stdout}`);
+        }
+      } catch (cloneErr: unknown) {
+        this.evictMachine(opts.machineId);
+        await this.client.destroySandbox(sbx.id).catch(() => {});
+        throw cloneErr;
       }
-      this.lastActivityMs.set(opts.machineId, Date.now());
     }
 
+    this.machines.set(opts.machineId, sbx);
+    this.lastActivityMs.set(opts.machineId, Date.now());
     return this.toHandle(opts.machineId, sbx);
   }
 
@@ -674,6 +788,12 @@ export class CursorMachineBridge {
     if (!sbx) {
       throw new Error(`Unknown Cursor machine '${machineId}'; call provisionMachine() first`);
     }
+    if (isTerminalSandboxState(sbx.state)) {
+      this.evictMachine(machineId);
+      throw new Error(
+        `Cursor machine '${machineId}' sandbox '${sbx.id}' is in terminal state '${sbx.state}'; call provisionMachine() to recreate it`,
+      );
+    }
     const idleSecs = sbx.idle_hibernate_secs ?? this.config.idleHibernateSecs ?? 600;
     const lastActive = this.lastActivityMs.get(machineId) ?? 0;
     if (
@@ -682,11 +802,37 @@ export class CursorMachineBridge {
       lastActive > 0 &&
       Date.now() - lastActive >= idleSecs * 1000
     ) {
-      sbx = await this.client.getSandbox(sbx.id);
+      try {
+        sbx = await this.client.getSandbox(sbx.id);
+      } catch (err: unknown) {
+        if (isNotFoundError(err)) {
+          this.evictMachine(machineId);
+          throw new Error(
+            `Cursor machine '${machineId}' sandbox '${sbx.id}' no longer exists; call provisionMachine() to recreate it`,
+          );
+        }
+        throw err;
+      }
+      if (isTerminalSandboxState(sbx.state)) {
+        this.evictMachine(machineId);
+        throw new Error(
+          `Cursor machine '${machineId}' sandbox '${sbx.id}' is in terminal state '${sbx.state}'; call provisionMachine() to recreate it`,
+        );
+      }
       this.machines.set(machineId, sbx);
     }
     if (sbx.state === "hibernated") {
-      sbx = await this.wakeMachine(machineId, sbx.id);
+      try {
+        sbx = await this.wakeMachine(machineId, sbx.id);
+      } catch (err: unknown) {
+        if (isNotFoundError(err)) {
+          this.evictMachine(machineId);
+          throw new Error(
+            `Cursor machine '${machineId}' sandbox '${sbx.id}' no longer exists; call provisionMachine() to recreate it`,
+          );
+        }
+        throw err;
+      }
     }
     return sbx;
   }
@@ -701,10 +847,26 @@ export class CursorMachineBridge {
       this.lastActivityMs.set(machineId, Date.now());
       return res;
     } catch (err: unknown) {
+      if (isNotFoundError(err)) {
+        this.evictMachine(machineId);
+        throw err;
+      }
       if (!isSandboxNotRunningError(err)) {
         throw err;
       }
-      const fresh = await this.client.getSandbox(sbx.id);
+      let fresh: Sandbox;
+      try {
+        fresh = await this.client.getSandbox(sbx.id);
+      } catch (getErr: unknown) {
+        if (isNotFoundError(getErr)) {
+          this.evictMachine(machineId);
+        }
+        throw getErr;
+      }
+      if (isTerminalSandboxState(fresh.state)) {
+        this.evictMachine(machineId);
+        throw err;
+      }
       this.machines.set(machineId, fresh);
       let ready: Sandbox;
       if (fresh.state === "hibernated") {
@@ -808,33 +970,34 @@ export class CursorMachineBridge {
     }
 
     const cached = this.machines.get(machineId);
-    this.machines.delete(machineId);
-    this.lastActivityMs.delete(machineId);
+    this.evictMachine(machineId);
 
+    const targetIds: string[] = [];
+    const seen = new Set<string>();
     if (cached) {
-      try {
-        await this.client.destroySandbox(cached.id);
-        return { destroyed: true, found: true, sandboxId: cached.id };
-      } catch (err: unknown) {
-        if (isNotFoundError(err)) {
-          return { destroyed: false, found: false, sandboxId: cached.id };
-        }
-        throw err;
-      }
+      seen.add(cached.id);
+      targetIds.push(cached.id);
     }
 
     const sandboxName = `cursor-machine-${machineId}`;
     const matches = await lookupSandboxesByExactNameOrId(this.client, sandboxName, machineId);
-    if (matches.length === 0) {
+    for (const sbx of matches) {
+      if (!seen.has(sbx.id)) {
+        seen.add(sbx.id);
+        targetIds.push(sbx.id);
+      }
+    }
+
+    if (targetIds.length === 0) {
       return { destroyed: false, found: false };
     }
 
     let destroyedAny = false;
-    let firstId: string | undefined;
-    for (const sbx of matches) {
-      firstId = firstId ?? sbx.id;
+    let firstId: string | undefined = cached?.id;
+    for (const sbxId of targetIds) {
+      firstId = firstId ?? sbxId;
       try {
-        await this.client.destroySandbox(sbx.id);
+        await this.client.destroySandbox(sbxId);
         destroyedAny = true;
       } catch (err: unknown) {
         if (!isNotFoundError(err)) throw err;
@@ -921,7 +1084,7 @@ export class OpenAIAgentsSandboxRunner {
       this.lastActivityMs > 0 &&
       Date.now() - this.lastActivityMs >= idleSecs * 1000;
 
-    if (this.sandbox && this.sandbox.state !== "hibernated" && !maybeStale) {
+    if (this.sandbox && this.sandbox.state !== "hibernated" && !isTerminalSandboxState(this.sandbox.state) && !maybeStale) {
       return this.sandbox;
     }
 
@@ -938,16 +1101,50 @@ export class OpenAIAgentsSandboxRunner {
     return promise;
   }
 
+  private clearLocalState(): void {
+    this.sandbox = undefined;
+    this.lastActivityMs = 0;
+    this.desktopStarted = false;
+  }
+
   private async doStart(name: string, maybeStale: boolean): Promise<Sandbox> {
     if (this.sandbox) {
-      if (maybeStale) {
-        this.sandbox = await this.client.getSandbox(this.sandbox.id);
+      if (isTerminalSandboxState(this.sandbox.state)) {
+        this.clearLocalState();
+      } else if (maybeStale) {
+        try {
+          const fresh = await this.client.getSandbox(this.sandbox.id);
+          if (isTerminalSandboxState(fresh.state)) {
+            this.clearLocalState();
+          } else {
+            this.sandbox = fresh;
+          }
+        } catch (err: unknown) {
+          if (isNotFoundError(err)) {
+            this.clearLocalState();
+          } else {
+            throw err;
+          }
+        }
       }
-      if (this.sandbox.state === "hibernated") {
-        this.sandbox = (await this.client.wakeSandbox(this.sandbox.id)).sandbox;
+      if (this.sandbox) {
+        if (this.sandbox.state === "hibernated") {
+          try {
+            this.sandbox = (await this.client.wakeSandbox(this.sandbox.id)).sandbox;
+            this.lastActivityMs = Date.now();
+            return this.sandbox;
+          } catch (err: unknown) {
+            if (isNotFoundError(err)) {
+              this.clearLocalState();
+            } else {
+              throw err;
+            }
+          }
+        } else {
+          this.lastActivityMs = Date.now();
+          return this.sandbox;
+        }
       }
-      this.lastActivityMs = Date.now();
-      return this.sandbox;
     }
 
     const secretName = this.config.openaiSecretName ?? "OPENAI_API_KEY";
@@ -998,10 +1195,26 @@ export class OpenAIAgentsSandboxRunner {
       this.lastActivityMs = Date.now();
       return res;
     } catch (err: unknown) {
+      if (isNotFoundError(err)) {
+        this.clearLocalState();
+        throw err;
+      }
       if (!isSandboxNotRunningError(err)) {
         throw err;
       }
-      const fresh = await this.client.getSandbox(sbx.id);
+      let fresh: Sandbox;
+      try {
+        fresh = await this.client.getSandbox(sbx.id);
+      } catch (getErr: unknown) {
+        if (isNotFoundError(getErr)) {
+          this.clearLocalState();
+        }
+        throw getErr;
+      }
+      if (isTerminalSandboxState(fresh.state)) {
+        this.clearLocalState();
+        throw err;
+      }
       this.sandbox = fresh;
       let ready: Sandbox;
       if (fresh.state === "hibernated") {
@@ -1105,11 +1318,19 @@ export class OpenAIAgentsSandboxRunner {
     if (this.pendingStart) {
       await this.pendingStart.catch(() => {});
     }
-    if (!this.sandbox) return;
-    await this.client.destroySandbox(this.sandbox.id);
-    this.sandbox = undefined;
-    this.lastActivityMs = 0;
-    this.desktopStarted = false;
+    const targetId = this.sandbox?.id;
+    if (!targetId) {
+      this.clearLocalState();
+      return;
+    }
+    try {
+      await this.client.destroySandbox(targetId);
+    } catch (err: unknown) {
+      if (!isNotFoundError(err)) {
+        throw err;
+      }
+    }
+    this.clearLocalState();
   }
 }
 
@@ -1196,7 +1417,7 @@ export class OpenCodeWorkspaceAdapter {
       this.lastActivityMs > 0 &&
       Date.now() - this.lastActivityMs >= idleSecs * 1000;
 
-    if (this.sandbox && this.sandbox.state !== "hibernated" && !maybeStale) {
+    if (this.sandbox && this.sandbox.state !== "hibernated" && !isTerminalSandboxState(this.sandbox.state) && !maybeStale) {
       return this.sandbox;
     }
 
@@ -1213,16 +1434,49 @@ export class OpenCodeWorkspaceAdapter {
     return promise;
   }
 
+  private clearLocalState(): void {
+    this.sandbox = undefined;
+    this.lastActivityMs = 0;
+  }
+
   private async doOpenWorkspace(name: string, maybeStale: boolean): Promise<Sandbox> {
     if (this.sandbox) {
-      if (maybeStale) {
-        this.sandbox = await this.client.getSandbox(this.sandbox.id);
+      if (isTerminalSandboxState(this.sandbox.state)) {
+        this.clearLocalState();
+      } else if (maybeStale) {
+        try {
+          const fresh = await this.client.getSandbox(this.sandbox.id);
+          if (isTerminalSandboxState(fresh.state)) {
+            this.clearLocalState();
+          } else {
+            this.sandbox = fresh;
+          }
+        } catch (err: unknown) {
+          if (isNotFoundError(err)) {
+            this.clearLocalState();
+          } else {
+            throw err;
+          }
+        }
       }
-      if (this.sandbox.state === "hibernated") {
-        this.sandbox = (await this.client.wakeSandbox(this.sandbox.id)).sandbox;
+      if (this.sandbox) {
+        if (this.sandbox.state === "hibernated") {
+          try {
+            this.sandbox = (await this.client.wakeSandbox(this.sandbox.id)).sandbox;
+            this.lastActivityMs = Date.now();
+            return this.sandbox;
+          } catch (err: unknown) {
+            if (isNotFoundError(err)) {
+              this.clearLocalState();
+            } else {
+              throw err;
+            }
+          }
+        } else {
+          this.lastActivityMs = Date.now();
+          return this.sandbox;
+        }
       }
-      this.lastActivityMs = Date.now();
-      return this.sandbox;
     }
 
     const providers = this.config.providers ?? ["anthropic", "openai", "openrouter", "gemini"];
@@ -1264,10 +1518,26 @@ export class OpenCodeWorkspaceAdapter {
       this.lastActivityMs = Date.now();
       return res;
     } catch (err: unknown) {
+      if (isNotFoundError(err)) {
+        this.clearLocalState();
+        throw err;
+      }
       if (!isSandboxNotRunningError(err)) {
         throw err;
       }
-      const fresh = await this.client.getSandbox(sbx.id);
+      let fresh: Sandbox;
+      try {
+        fresh = await this.client.getSandbox(sbx.id);
+      } catch (getErr: unknown) {
+        if (isNotFoundError(getErr)) {
+          this.clearLocalState();
+        }
+        throw getErr;
+      }
+      if (isTerminalSandboxState(fresh.state)) {
+        this.clearLocalState();
+        throw err;
+      }
       this.sandbox = fresh;
       let ready: Sandbox;
       if (fresh.state === "hibernated") {
@@ -1335,10 +1605,19 @@ export class OpenCodeWorkspaceAdapter {
     if (this.pendingOpen) {
       await this.pendingOpen.catch(() => {});
     }
-    if (!this.sandbox) return;
-    await this.client.destroySandbox(this.sandbox.id);
-    this.sandbox = undefined;
-    this.lastActivityMs = 0;
+    const targetId = this.sandbox?.id;
+    if (!targetId) {
+      this.clearLocalState();
+      return;
+    }
+    try {
+      await this.client.destroySandbox(targetId);
+    } catch (err: unknown) {
+      if (!isNotFoundError(err)) {
+        throw err;
+      }
+    }
+    this.clearLocalState();
   }
 }
 

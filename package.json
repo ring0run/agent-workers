@@ -1,6 +1,6 @@
 {
   "name": "@ring0/agent-workers",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Safe YOLO reference worker adapters for Claude Managed Agents, Cursor Self-Hosted Machines, OpenAI Agents SDK, and OpenCode backed by ring0.run bare-metal microVMs.",
   "homepage": "https://ring0.run",
   "repository": {
